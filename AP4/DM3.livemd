@@ -1,0 +1,401 @@
+# Devoir 3 · Une perte à la main
+
+```elixir
+Mix.install([
+  {:nx, "~> 1.1"},
+  # {:exla, "~> 1.1"},
+  # {:emlx, "~> 0.6"},   # sur Mac Apple Silicon, à la place d'EXLA
+  {:axon, "0.9.0"},
+  {:polaris, "0.2.0"},
+  {:kino, "~> 0.19.1"},
+  {:kino_vega_lite, "0.1.13"}
+], config: [
+  elixir: [
+    dbg_callback: {Kino.Debug, :dbg, [{Macro, :dbg, []}]}
+  ],
+  # nx: [default_backend: EXLA.Backend]
+  # nx: [default_backend: EMLX.Backend]   # avec EMLX, sur Mac
+])
+```
+
+## La question du devoir
+
+Trois tickets de taxi : 2 km pour 9 €, 5 km pour 15 € et 10 km pour 25 €.
+Parmi des dizaines de tarifs `prix ≈ w × km + b`, où `w` est le prix du
+kilomètre et `b` la prise en charge, lequel se trompe le moins ? Nx calcule
+toutes les erreurs d'un coup ; puis nous chercherons le meilleur tarif sans
+voir la courbe, en suivant sa pente.
+
+> **Repères** : environ 45 min, de préférence avant la prochaine séance : quatre parties de
+> 8 à 12 min et une trace de 5 min. Tout ce qui sert est rappelé sur place ;
+> pour revoir la séance : [AP4, slides 12–14](https://ap-2026.noce.fr/slides/AP4.html#12)
+> et les sections 6 et 7 du carnet `ap4-02-tenseurs`.
+
+> **À rendre** · Enregistrez ce carnet sous `AP4/devoir-3-perte.livemd` dans
+> votre dépôt `ap-homework`, puis commitez et poussez : il fait partie du rendu
+> `CYCLE2`, avec le devoir 4, au plus tard le **dimanche 3 janvier 2027 à 23 h 59** (heure de Paris) ;
+> les carnets de séance, eux, ne se rendent pas. Vous travaillez seul, ou en
+> binôme si je l'annonce en cours : le binôme rend une copie commune, déposée
+> dans les deux dépôts, avec un fichier `AP4/BINOME.md` qui nomme les deux
+> élèves ; chacun y écrit, en son nom, cinq lignes sur ce qu'il a compris et sur
+> une trace qu'il sait refaire seul.
+
+Chaque fonction porte ses exemples en doctest, que Livebook exécute à chaque
+évaluation de sa cellule ; ajoutez-en un à vous quand la consigne le propose. La cellule
+suivante, fournie, prépare les tests et définit `courbe`, qui trace une perte.
+
+```elixir
+ExUnit.start(autorun: false)
+courbe = fn ws, pertes ->
+  points = Enum.zip_with(Nx.to_list(ws), Nx.to_list(pertes), fn w, p -> %{w: w, perte: p} end)
+
+  VegaLite.new(width: 360, height: 240)
+  |> VegaLite.data_from_values(points)
+  |> VegaLite.mark(:line, point: true)
+  |> VegaLite.encode_field(:x, "w", type: :quantitative)
+  |> VegaLite.encode_field(:y, "perte", type: :quantitative)
+end
+
+:ok
+```
+
+## 1 · L'erreur d'un tarif
+
+Distances et prix tiennent dans deux vecteurs de forme `{3}`.
+
+```elixir
+km = Nx.tensor([2.0, 5.0, 10.0])
+prix = Nx.tensor([9.0, 15.0, 25.0])
+```
+
+Comme en section 6 du carnet `ap4-02`, l'erreur d'un tarif `(w, b)` est la
+MSE : la moyenne des carrés des écarts entre prédictions et prix.
+
+$$L(w, b) = \frac{1}{3}\sum_{i=1}^{3}(w\,\mathrm{km}_i + b - \mathrm{prix}_i)^2$$
+
+![Les tickets, la droite d'essai km + 4, ses écarts et leurs carrés.](https://ap-2026.noce.fr/diagrams/devoir3/tickets-ecarts.svg)
+
+Le schéma fait le calcul pour `w = 1` et `b = 4`. Faites-le à la main pour
+`w = 2` et `b = 4`, en remplaçant la ligne ci-dessous par vos trois écarts.
+
+> `L(2, 4)` : (1 + 1 + 1)/3 = 1
+
+Écrivez `Loss.mse/4` au pipe en partant de `km` : `Nx.multiply(w)`,
+`Nx.add(b)`, `Nx.subtract(prix)`, `Nx.pow(2)`, `Nx.mean()`. Le contrôle des
+formes est déjà écrit. Ajoutez un doctest à vous : le tarif `w = 2`, `b = 5`.
+
+```elixir
+defmodule Loss do
+  @doc """
+  L'erreur quadratique moyenne du tarif `w × km + b` sur les tickets.
+
+      iex> km = Nx.tensor([2.0, 5.0, 10.0])
+      iex> Loss.mse(2.0, 4.0, km, Nx.tensor([9.0, 15.0, 25.0])) |> Nx.to_number()
+      1.0
+      iex> Loss.mse(2.0, 4.0, Nx.tensor([2.0, 5.0, 10.0]), Nx.tensor([9.0, 15.0]))
+      ** (ArgumentError) Formes différentes
+      iex> km = Nx.tensor([2.0, 5.0, 10.0])
+      iex> Loss.mse(2.0, 5.0, km, Nx.tensor([9.0, 15.0, 25.0])) |> Nx.to_number()
+      0.0
+  """
+  def mse(w, b, km, prix) do
+    if Nx.shape(km) != Nx.shape(prix), do: raise(ArgumentError, "Formes différentes")
+    km
+    |> Nx.multiply(w)
+    |> Nx.add(b)
+    |> Nx.subtract(prix)
+    |> Nx.pow(2)
+    |> Nx.mean()
+  end
+end
+```
+
+## 2 · Dix-sept tarifs d'un seul calcul
+
+Fixons `b = 4` et essayons 17 valeurs de `w`, de 0 à 4 par pas de 0.25. Le
+piège de la section 7 d'AP4 devient l'outil : une colonne `{k, 1}` combinée à
+un vecteur `{3}` donne un tableau `{k, 3}`, où *chaque* ligne rencontre
+*chaque* ticket. Regardez sur deux valeurs de `w` :
+
+```elixir
+Nx.tensor([[1.0], [2.0]]) |> Nx.multiply(km)
+```
+
+![ws en colonne fois km, puis les carrés des écarts, puis une perte par valeur de w.](https://ap-2026.noce.fr/diagrams/devoir3/rangee-formes.svg)
+
+Écrivez `Sweep.over_w/4`, qui rend les `k` pertes des `k` valeurs de `ws`, en
+suivant le schéma : `{k} = Nx.shape(ws)`, puis
+`ws |> Nx.reshape({k, 1}) |> Nx.multiply(km)`, suivi du même pipe qu'en
+partie 1, la moyenne se prenant sur l'axe des tickets, `Nx.mean(axes: [1])`. Le doctest essaie trois tarifs avec `b = 5`.
+
+```elixir
+defmodule Sweep do
+  @doc """
+  Les pertes des valeurs de `ws`, la prise en charge `b` étant fixée.
+
+      iex> km = Nx.tensor([2.0, 5.0, 10.0])
+      iex> prix = Nx.tensor([9.0, 15.0, 25.0])
+      iex> Sweep.over_w(Nx.tensor([1.0, 2.0, 3.0]), 5.0, km, prix) |> Nx.to_list()
+      [43.0, 0.0, 43.0]
+  """
+  def over_w(ws, b, km, prix) do
+    {k} = Nx.shape(ws)
+    ws
+    |> Nx.reshape({k,1})
+    |> Nx.multiply(km)
+    |> Nx.add(b)
+    |> Nx.subtract(prix)
+    |> Nx.pow(2)
+    |> Nx.mean(axes: [1])
+
+  end
+end
+```
+
+Sans `axes: [1]`, que rendrait `Sweep.over_w` ? Essayez, puis remettez-le.
+
+<!-- livebook:{"break_markdown":true} -->
+
+Réponse : Sans 'axes: [1]'  on rendrait la moyenne la colonne 'pertes' dans le graphique ci-dessus
+
+## 3 · Le meilleur tarif de la rangée
+
+Prévoyez l'allure de la courbe avec `b = 4` : où est son point le plus bas,
+vaut-il zéro ?
+
+<!-- livebook:{"break_markdown":true} -->
+
+Si on dérive deux fois L(w,b) partiellement à w, on obtient une constante positive, donc il est logique d'attendre une parabole ouverte. En revanche, on obtient 0 pour b = 5 plus haut, donc impossible qu'on trouve 0 avec une valeur de b égale à 4.
+
+```elixir
+ws = Nx.tensor(for i <- 0..16, do: i * 0.25)
+courbe.(ws, Sweep.over_w(ws, 4.0, km, prix))
+```
+
+`Nx.argmin(t)` rend l'*indice* de la plus petite valeur, un tenseur que
+`Nx.to_number` convertit ; `ws[i]` rend le tenseur d'indice `i`, comme en NumPy,
+à convertir aussi avec `Nx.to_number`.
+Écrivez `Best.of_row/2`, qui rend `{w, perte}` pour le meilleur tarif.
+
+```elixir
+defmodule Best do
+  @doc """
+  La valeur de `ws` de plus petite perte, avec cette perte.
+
+      iex> Best.of_row(Nx.tensor([1.0, 2.0, 3.0]), Nx.tensor([43.0, 0.0, 43.0]))
+      {2.0, 0.0}
+  """
+  def of_row(ws, losses) do
+    i = Nx.argmin(losses) |> Nx.to_number()
+    {Nx.to_number(ws[i]), Nx.to_number(losses[i])}
+  end
+end
+```
+
+Attendu : `{2.0, 0.0}` avec `b = 5`, mais `2.25` avec `b = 4`, et non le `2`
+du tarif. Expliquez cet écart en une phrase, dans votre trace.
+
+```elixir
+[
+  {"b = 5", Best.of_row(ws, Sweep.over_w(ws, 5.0, km, prix))},
+  {"b = 4", Best.of_row(ws, Sweep.over_w(ws, 4.0, km, prix))}
+]
+```
+
+## 4 · Descendre en suivant la pente
+
+Avec deux paramètres, la grille coûte déjà des centaines de calculs ; avec
+des milliers, elle est hors de portée. Autre idée : partir d'un tarif et le
+corriger pas à pas, en ne regardant que la pente de la perte là où l'on est.
+Pour la pente de `f` en `v`, comparons `f` juste avant et juste après, à un
+petit pas `h` :
+
+$$\text{pente}(v) \approx \frac{f(v + h) - f(v - h)}{2h}$$
+
+Écrivez `Slope.estimate/3` ; `f` est une fonction anonyme, qui s'appelle par
+`f.(v + h)`.
+
+```elixir
+defmodule Slope do
+  @doc """
+  La pente de `f` en `v`, estimée avec un pas `h`.
+
+      iex> Slope.estimate(fn v -> v * v end, 3.0, 0.5)
+      6.0
+  """
+  def estimate(f, v, h) do
+    (f.(v+h) - f.(v - h))/(2*h)
+  end
+end
+```
+
+Voici la pente de la perte, `b = 5` fixé, en sept valeurs de `w`. Prévoyez où
+elle change de signe, puis exécutez.
+
+```elixir
+f = fn w -> Nx.to_number(Loss.mse(w, 5.0, km, prix)) end
+
+for w <- [0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0] do
+  %{w: w, perte: Float.round(f.(w), 1), pente: Float.round(Slope.estimate(f, w, 0.01), 1)}
+end
+|> Kino.DataTable.new(keys: [:w, :perte, :pente])
+```
+
+![La parabole L(w, 5) et ses pentes estimées, −86 en w = 1 et +86 en w = 3.](https://ap-2026.noce.fr/diagrams/devoir3/pente-minimum.svg)
+
+En `w = 1`, sans voir la courbe, dans quel sens déplacez-vous `w` pour faire
+baisser la perte ? Et en `w = 3` ? La règle qui en découle : `w` devient
+`w − taux × pente(w)`, un pas d'autant plus grand que la pente est forte.
+
+Écrivez `Guide.walk(f, w, taux, n)`, qui rend les `n + 1` valeurs
+successives de `w`, départ compris, par récursion comme en AP1 : sans pas
+restant, `[w]`, clause écrite ; sinon `[w | walk(f, suivant, taux, n - 1)]`,
+où `suivant` est le `w` corrigé, avec `h = 0.01`.
+
+```elixir
+defmodule Guide do
+  @doc """
+  Les valeurs successives de `w`, en `n` pas guidés par la pente.
+
+      iex> Guide.walk(fn v -> v * v end, 1.0, 0.25, 2) |> Enum.map(&Float.round(&1, 3))
+      [1.0, 0.5, 0.25]
+  """
+  def walk(_f, w, _taux, 0), do: [w]
+
+  def walk(f, w, taux, n) do
+    # le w corrigé : w - taux * Slope.estimate(f, w, 0.01)
+    [w | walk(f ,w - taux*Slope.estimate(f,w, 0.01) ,taux ,n-1 )]
+  end
+end
+```
+
+Deux marches depuis `w = 0`, l'une à petit taux, l'autre à grand taux :
+
+```elixir
+for taux <- [0.005, 0.03] do
+  %{taux: taux, marche: Enum.map(Guide.walk(f, 0.0, taux, 3), &Float.round(&1, 2))}
+end
+```
+
+Le test ci-dessous en fait des propriétés : avec le petit taux, la perte
+baisse à chaque pas ; avec le grand, elle finit plus haut ; partie de
+`w = 4`, la marche se rapproche de 2. Exécutez-le : vos fonctions passent-elles ?
+
+```elixir
+defmodule GuideTest do
+  use ExUnit.Case
+
+  defp f(w) do
+    Nx.to_number(Loss.mse(w, 5.0, Nx.tensor([2.0, 5.0, 10.0]), Nx.tensor([9.0, 15.0, 25.0])))
+  end
+
+  test "à petit taux, la perte baisse à chaque pas" do
+    pertes = Enum.map(Guide.walk(&f/1, 0.0, 0.005, 5), &f/1)
+    assert pertes == Enum.sort(pertes, :desc)
+  end
+
+  test "à grand taux, la perte finit plus haut qu'au départ" do
+    marche = Guide.walk(&f/1, 0.0, 0.03, 3)
+    assert f(List.last(marche)) > f(0.0)
+  end
+
+  test "partie de w = 4, la marche se rapproche de 2" do
+    marche = Guide.walk(&f/1, 4.0, 0.005, 3)
+    assert abs(List.last(marche) - 2) < abs(4.0 - 2)
+  end
+end
+
+ExUnit.run()
+```
+
+Comparez les deux marches, dans votre trace, en deux ou trois phrases chiffrées : avec quel taux
+`w` s'approche-t-il de 2 ? Avec l'autre, pourquoi la perte augmente-t-elle,
+alors que la pente indique le bon sens ?
+
+## Pour aller plus loin
+
+Rien de ce qui suit n'est demandé ni noté ; travaillez dans des cellules à vous.
+
+* **L'autre courbe.** Tracez celle de `b = 5` avec `courbe` : où est son
+  point le plus bas ?
+
+* **Une grille trop courte.** Essayez `Best.of_row` sur la grille
+  `Nx.tensor([0.0, 0.5, 1.0])`, qui s'arrête avant le minimum : comment
+  voit-on, dans la réponse, qu'il faut élargir la grille ?
+
+* **Un test à vous.** Ajoutez à `GuideTest` un quatrième test : partie de
+  `w = 4` au grand taux, la marche s'éloigne-t-elle de 2 ?
+
+* **Deux paramètres d'un coup.** Faites varier `b` de 0 à 10 par pas de 0.5
+  (21 valeurs) en même temps que `w`. La règle d'AP4 vaut à trois axes :
+  `ws` en `{17, 1, 1}`, `bs` en `{1, 21, 1}`, les tickets en `{3}` donnent
+  `{17, 21, 3}`, puis la moyenne sur l'axe 2 un tableau `{17, 21}`. Retrouvez
+  le meilleur couple : `Nx.argmin` numérote les cases ligne par ligne, et
+  `div` et `rem` par 21 rendent la ligne et la colonne.
+
+![Les axes de w, de b et des tickets, puis les cases du tableau {17, 21} numérotées ligne par ligne.](https://ap-2026.noce.fr/diagrams/devoir3/grille-pertes.svg)
+
+* **Le coût de la grille.** À 17 valeurs par paramètre, combien de pertes pour
+  3 paramètres, pour 33 ? En combien de temps, à une microseconde la perte ?
+* **Un pas trop fin.** En `w = 3`, prenez `h = 1.0e-5`, `1.0e-6`, puis
+  `1.0e-7`. Un flottant 32 bits garde environ sept chiffres : que reste-t-il
+  de `f(v + h) − f(v − h)` ?
+
+## Bonus théorique · facultatif, sur papier
+
+**Pourquoi le grand taux diverge.** La partie 4 a montré deux marches : au
+taux 0,005, `w` s'approche de 2 ; au taux 0,03, il s'en éloigne en
+zigzaguant. Expliquons-le à la main, sans ordinateur, avec `b = 5` fixé.
+Rédigez sur papier et remettez au début d'AP6 (mardi 5 janvier), séparément du carnet :
+
+1. Avec les trois tickets du devoir (2 km pour 9 €, 5 km pour 15 €, 10 km
+   pour 25 €), écrivez $L(w) = \frac{1}{3}\sum_i (w\,\mathrm{km}_i + 5 - \mathrm{prix}_i)^2$. Que valent les $\mathrm{prix}_i - 5$ ? Montrez que
+   $L(w) = c\,(w - 2)^2$ et donnez $c$.
+2. Calculez $L'(w)$. Un pas de la marche s'écrit
+   $w_{n+1} = w_n - \tau\,L'(w_n)$, où $\tau$ est le taux. Montrez que
+   $w_{n+1} - 2 = q\,(w_n - 2)$, et donnez $q$ en fonction de $\tau$.
+3. Calculez $q$ pour $\tau = 0{,}005$ et pour $\tau = 0{,}03$, puis $w_1$
+   depuis $w_0 = 0$. Reliez le signe et la valeur absolue de $q$ aux deux
+   marches du carnet : l'une s'approche de 2, l'autre s'en éloigne en
+   zigzaguant. Pour quels taux la marche converge-t-elle vers 2 ?
+4. Quel taux atteint 2 en un seul pas ? Que se passe-t-il, d'après $q$, quand on
+   prend exactement le double de ce taux ?
+
+Durée indicative : 20 à 25 min, en plus du devoir. Un raisonnement expliqué
+suffit. Ce bonus peut ajouter jusqu'à deux points à CYCLE2, sans dépasser 20.
+
+## Garder une trace
+
+En phrases courtes, avec vos nombres : la prochaine séance en repartira.
+
+1. Les formes des étapes de `Sweep.over_w`, et le rôle de chaque axe.
+2. Le meilleur tarif avec `b = 4`, et pourquoi ce n'est pas 2.
+3. L'effet du taux sur la marche guidée, avec les nombres des deux marches.
+
+> Votre trace : …
+
+Avant de rendre, évaluez le carnet de haut en bas dans une session vide. Un
+devoir incomplet se rend aussi : laissez une cellule non faite avec vos essais,
+et dites-le dans votre trace.
+
+La prochaine séance s'ouvrira par un quiz de dix minutes sur le chapitre 4 du
+[poly](https://ap-2026.noce.fr/poly/poly-elixir.pdf), « Des tenseurs et des
+graphes ».
+
+Pour toute question, vous pouvez me contacter par email :
+[aurelien.noce@minesparis.psl.eu](mailto:aurelien.noce@minesparis.psl.eu).
+
+<!-- livebook:{"break_markdown":true} -->
+
+1)
+ws                   {k}
+|> Nx.reshape({k,1}) {k, 1}
+|> Nx.multiply(km)   {k, 3}
+|> Nx.add(b)
+|> Nx.subtract(prix)
+|> Nx.pow(2)
+|> Nx.mean(axes: [1]){k}
+
+1. C'est 2.25, et je ne comprends pas trop la question, c'est simplement celui qui minimise la MSE ... Et ce n'est pas la même chose que quand b = 5, puisque b n'est pas égal à 5. ( je ne sais pas trop ce que je suis censé dire ici)
+
+2. Pour un taux 0.005, la marche arrive à 1.63 en abscisse, ce qui est plutot proche de 2, en comparaison à 9.89 qu'on obtient pour un taux de 0.03. Pour le grand taux, la perte finit par augmenter alosr qu'on va dans le bon sens, pour la simple raison qu'on dépasse de loin l'abscisse qui minimise. En effet on passe de -2.99 à 9.89.
